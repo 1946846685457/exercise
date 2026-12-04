@@ -4,9 +4,6 @@ import uuid
 import re
 from docx import Document
 import requests
-from streamlit_local_storage import LocalStorage
-
-ls = LocalStorage()
 
 # ========== 魔搭 ModelScope 配置 ==========
 API_KEY = st.secrets.get("MODELSCOPE_TOKEN", "")
@@ -50,13 +47,13 @@ def prompt_analyze_material(source_text):
 输出严格 JSON，不要多余文字。
 字段：
 "recommend_total": 推荐目标总题数（整数，范围 5～60）
-"knowledge_points": 数组，里面是提炼出来的知识点名称，后续用来作为题目的 category。
+"knowledge_points": 数组，里面是提炼出来的知识点名称，后续用作题目的 category。
 
 规则：
 - 内容少、知识点稀疏 → 5～12
-- 中等篇幅、知识点适中 → 13～30
-- 内容量大、考点密集 → 31～60
-知识点名称简短，适合做分类标签。
+- 中等篇幅、知识点适中 →13～30
+- 内容量大、考点密集 →31～60
+知识点名称简短，适合作为分类标签。
 
 材料：
 {source_text}
@@ -64,25 +61,25 @@ def prompt_analyze_material(source_text):
 
 def prompt_generate_batch(source_text, batch_size, knowledge_list, user_req):
     knowledge_hint = f"优先使用这些知识点作为分类：{knowledge_list}" if knowledge_list else ""
-    default_rule = "优先抓取核心考点，多选保证至少两个正确选项，填空只挖关键名词，不出偏题怪题。"
+    default_rule = "优先抓取核心考点，多选题保证至少两个正确选项，填空题只挖关键名词，不出偏题怪题。"
     final_req = user_req.strip() if user_req.strip() else default_rule
     return f"""严格遵守下面全部规则，生成 {batch_size} 道题目。
 {knowledge_hint}
 额外出题要求：{final_req}
 题型混合：单选 single、多选 multiple、填空 fill。
-强制输出纯 JSON，不要任何解释、前言、备注、markdown 标记，不要加 ```。
+只输出纯 JSON，不要任何解释、前言、备注、markdown 标记，不要 ```。
 字段定义：
 type：single / multiple / fill
 question：题干文字
 options：数组，填空写 []
-answer：单选是字符串；多选是字符串数组；填空是参考答案字符串
+answer：单选为字符串；多选为字符串数组；填空为参考答案字符串
 explain：解析，贴合原文
 category：知识点/章节分类名称
 
 示例：
 [
   {{
-    "qid":1,
+    "qid":"xxx",
     "type":"single",
     "question":"xxx",
     "options":["A","B","C","D"],
@@ -100,24 +97,20 @@ def prompt_review_question(raw_q):
     return f"""审核这道题目，判断是否合格。
 输出 JSON，字段：
 "status": "pass" / "fix" / "reject"
-"fixed": 修正后的完整题目（status=fix 时填写，其他为空）
+"fixed": 修正后的完整题目（status=fix 时填写，其余为空）
 "reason": 简短原因。
 校验点：答案有效、选项匹配、没有明显错误、不重复。
 题目：
 {raw_q}
 """
 
-def load_all_banks():
-    raw = ls.getItem("quiz_banks")
-    if raw is None:
-        return {}
-    try:
-        return json.loads(raw)
-    except:
-        return {}
-
-def save_banks(banks):
-    ls.setItem("quiz_banks", json.dumps(banks, ensure_ascii=False))
+def init_state():
+    if "quiz_banks" not in st.session_state:
+        st.session_state["quiz_banks"] = {}
+    if "selected_bank_id" not in st.session_state:
+        st.session_state["selected_bank_id"] = None
+    if "analysis_result" not in st.session_state:
+        st.session_state["analysis_result"] = None
 
 def judge_answer(q, user_ans):
     t = q["type"]
@@ -139,12 +132,8 @@ def get_q_color(q):
         return "#ffffff"
     return "#ccffcc" if q["judged_correct"] else "#ffcccc"
 
-if "selected_bank_id" not in st.session_state:
-    st.session_state.selected_bank_id = None
-if "analysis_result" not in st.session_state:
-    st.session_state.analysis_result = None
-
-banks = load_all_banks()
+init_state()
+banks = st.session_state["quiz_banks"]
 
 st.title("分批累积题库｜自动判题｜答题卡颜色标记")
 tab_new, tab_manage, tab_do = st.tabs(["新建/追加题库", "题库管理", "刷题"])
@@ -152,19 +141,19 @@ tab_new, tab_manage, tab_do = st.tabs(["新建/追加题库", "题库管理", "�
 # 新建追加
 with tab_new:
     bank_mode = st.radio("模式", ["新建空题库", "选中已有题库追加题目"])
-    bank_id = None
+    bid = None
     if bank_mode == "新建空题库":
         bname = st.text_input("题库名称")
         if st.button("创建空题库") and bname.strip():
-            bid = str(uuid.uuid4())
-            banks[bid] = {
+            new_bid = str(uuid.uuid4())
+            banks[new_bid] = {
                 "name": bname,
                 "source_text": "",
                 "target_total": 10,
                 "knowledge_list": [],
                 "questions": []
             }
-            save_banks(banks)
+            st.session_state["quiz_banks"] = banks
             st.success("创建成功")
             st.rerun()
     else:
@@ -198,7 +187,7 @@ with tab_new:
                 banks[bid]["source_text"] = text_content
                 banks[bid]["knowledge_list"] = st.session_state.analysis_result["knowledge_points"]
                 banks[bid]["target_total"] = st.session_state.analysis_result["recommend_total"]
-                save_banks(banks)
+                st.session_state["quiz_banks"] = banks
                 st.success("分析完成")
             except Exception as e:
                 st.error(f"解析失败：{e}")
@@ -231,7 +220,7 @@ with tab_new:
                             fixed_q["is_manual_wrong"] = False
                             banks[bid]["questions"].append(fixed_q)
                             added += 1
-                    save_banks(banks)
+                    st.session_state["quiz_banks"] = banks
                     st.success(f"本轮入库 {added} 题，当前总数：{len(banks[bid]['questions'])} / {target_total}")
                 except Exception as e:
                     st.error(f"本轮生成/校验出错：{e}")
@@ -255,11 +244,11 @@ with tab_manage:
                 col1, col2 = st.columns(2)
                 if col1.button("手动标记错题", key=f"mw_{bid}_{q['qid']}"):
                     q["is_manual_wrong"] = not q.get("is_manual_wrong", False)
-                    save_banks(banks)
+                    st.session_state["quiz_banks"] = banks
                     st.rerun()
                 if col2.button("删除该题", key=f"del_{bid}_{q['qid']}"):
                     bk["questions"].pop(idx)
-                    save_banks(banks)
+                    st.session_state["quiz_banks"] = banks
                     st.rerun()
                 st.markdown("</div>", unsafe_allow_html=True)
         # CSV 导出
@@ -270,6 +259,9 @@ with tab_manage:
             line = f"{q['type']},{q['category']},{q['question']},{opt_str},{ans_str},{q['explain']}\n"
             csv_text += line
         st.download_button("导出 CSV（给其他刷题软件）", csv_text, file_name="quiz.csv", mime="text/csv")
+        # 备份 JSON
+        json_str = json.dumps(bk, ensure_ascii=False, indent=2)
+        st.download_button("导出 JSON 备份", json_str, file_name="bank_backup.json", mime="application/json")
 
 # 刷题
 with tab_do:
@@ -320,11 +312,11 @@ with tab_do:
                 if st.button("提交答案判题"):
                     ok = judge_answer(q, user_ans)
                     q["judged_correct"] = ok
-                    save_banks(banks)
+                    st.session_state["quiz_banks"] = banks
                     st.success("答对 ✅" if ok else "答错 ❌")
                 if st.button("切换手动错题标记", key=f"sw_{q['qid']}"):
                     q["is_manual_wrong"] = not q.get("is_manual_wrong", False)
-                    save_banks(banks)
+                    st.session_state["quiz_banks"] = banks
                     st.rerun()
                 if st.checkbox("查看解析", key=f"exp_{q['qid']}"):
                     st.write(f"解析：{q['explain']}")
