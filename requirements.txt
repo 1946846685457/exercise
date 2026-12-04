@@ -2,4 +2,3 @@ streamlit
 requests
 pdfplumber
 python-docx
-streamlit-local-storage
