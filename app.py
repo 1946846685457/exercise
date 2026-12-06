@@ -6,6 +6,7 @@ import time
 from io import BytesIO
 from PyPDF2 import PdfReader
 from docx import Document
+from pptx import Presentation
 from openai import OpenAI, APIError, APITimeoutError
 
 st.set_page_config(page_title="AI刷题工具", layout="wide")
@@ -23,7 +24,6 @@ _verify_cache_expire = 0.0
 ERROR_BANK_NAME = "❌ 错题本"
 # ============================================================
 
-# 会话初始化
 def init_session():
     if "bank_list" not in st.session_state:
         st.session_state.bank_list = {ERROR_BANK_NAME: []}
@@ -128,6 +128,12 @@ def read_text_from_file(uploaded_file):
             text += para.text + "\n"
     elif name.endswith(".txt"):
         text = uploaded_file.read().decode("utf-8", errors="ignore")
+    elif name.endswith(".pptx"):
+        prs = Presentation(uploaded_file)
+        for slide in prs.slides:
+            for shape in slide.shapes:
+                if hasattr(shape, "text"):
+                    text += shape.text + "\n"
     return text
 
 def parse_question_json(raw):
@@ -325,19 +331,28 @@ if bank_names:
     st.session_state.current_bank = selected_bank
 
 if page == "📄 资料导入AI出题":
-    st.header("上传资料，AI生成题目")
-    uploaded = st.file_uploader("支持 PDF / Word / TXT", type=["pdf", "docx", "txt"])
+    st.header("AI生成题目")
+    tab_text, tab_file = st.tabs(["📝 直接粘贴纯文本", "📁 上传文件（pdf/docx/pptx/txt）"])
+    source_text = ""
+    with tab_text:
+        source_text = st.text_area("粘贴材料文字", height=300)
+    with tab_file:
+        uploaded = st.file_uploader("文件", type=["pdf", "docx", "pptx", "txt"])
+        if uploaded:
+            source_text = read_text_from_file(uploaded)
+            st.success("文件读取完成")
+
     bank_name = st.text_input("新建题库名称", value="")
     num = st.slider("单次生成题量", 3, 20, 8)
     custom_prompt = st.text_area("补充出题要求",
         "提炼知识点，输出单选、多选、判断、填空、简答，输出严格JSON数组，字段title,type,options,answer,analysis,category")
-    if uploaded and bank_name and st.button("开始生成"):
+
+    if source_text and bank_name and st.button("开始生成"):
         if not token:
             st.error("请到 Streamlit 后台 Secrets 添加 MODEL_SCOPE_TOKEN")
             st.stop()
-        text = read_text_from_file(uploaded)
         prompt = f"""参考材料：
-{text}
+{source_text}
 任务：{custom_prompt}
 一共生成 {num} 道题。
 type只能是 single / multiple / judge / fill / essay。
