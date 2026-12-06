@@ -1,4 +1,7 @@
 streamlit
-requests
-pdfplumber
+pandas
+openpyxl
 python-docx
+PyPDF2
+openai
+requests
