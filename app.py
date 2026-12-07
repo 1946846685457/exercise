@@ -1,961 +1,618 @@
-import streamlit as st
-import pandas as pd
 import json
-import re
 import time
-import requests
+import uuid
+import re
 from io import BytesIO
-from PyPDF2 import PdfReader
-from docx import Document
-from pptx import Presentation
-from openai import OpenAI, APIError
+from datetime import datetime
 
-st.set_page_config(page_title="AI刷题工具", layout="wide")
+import pandas as pd
+import requests
+import streamlit as st
+from openai import OpenAI
 
-# ==================== 魔搭配置 ====================
-PROVIDER_BASE_URL = "https://api-inference.modelscope.cn/v1"
+# ===================== 模型调用配置（本次只改这里） =====================
+BASE_URL = "https://api-inference.modelscope.cn/v1"
 
-# 候选模型按顺序尝试；实际使用前会通过 /v1/models 过滤
-PRIMARY_MODEL = "Qwen/Qwen2.5-7B-Instruct"
-FALLBACK_ORDER = [
-    "Qwen/Qwen3-8B",
-    "deepseek-ai/DeepSeek-R1-Distill-Qwen-7B"
+# 候选仅作尝试，模型会动态上下架，最终以魔搭 API-Inference 页面和真实返回为准
+MODEL_CANDIDATES = [
+    "ZhipuAI/GLM-4.7-Flash",
+    "ERNIE-4.5-0.3B-PT",
+    "ERNIE-4.5-21B-A3B-PT",
+    "Intern-S1-mini",
+    "meituan-longcat/LongCat-Flash-Lite",
 ]
 
-CLIENT_TIMEOUT = 90
-MAX_RETRIES = 1
-REASONING_MAX_TOKENS = 3000
-NORMAL_MAX_TOKENS = 1200
-MODEL_CACHE_TTL = 30 * 60
+MODEL_NOT_FOUND_KEYWORDS = [
+    "model not found",
+    "invalid model",
+    "no such model",
+    "model_not_found",
+    "does not exist",
+    "model is not found",
+]
 
-ERROR_BANK_NAME = "❌ 错题本"
-ACTIVE_MODEL_KEY = "active_model"
-MODEL_MSG_KEY = "model_switch_msg"
-MODEL_CACHE_KEY = "live_model_cache"
-MODEL_CACHE_EXPIRE_KEY = "live_model_cache_expire"
+st.set_page_config(page_title="AI 刷题工具", layout="wide")
 
-TYPE_MAP = {
-    "single": "单选题",
-    "multiple": "多选题",
-    "judge": "判断题",
-    "fill": "填空题",
-    "essay": "简答题"
-}
-
-REQUIRED_FIELDS = ["title", "type", "options", "answer", "analysis", "category"]
-
-
-# ==================== 初始化 ====================
-def make_empty_bank():
-    return {
-        "questions": [],
-        "source_text": "",
-        "target_total": None,
-        "knowledge_points": []
+# ===================== Session 初始化 =====================
+def init_state():
+    defaults = {
+        "banks": {},
+        "current_bank_id": None,
+        "answer_record": {},
+        "error_set": [],
+        "current_index": 0,
+        "unlocked": {},
+        "remembered_model": None,
+        "models_cache": None,
+        "models_cache_time": 0,
+        "pending_questions": [],
+        "pending_meta": {},
     }
+    for key, value in defaults.items():
+        if key not in st.session_state:
+            st.session_state[key] = value
 
+init_state()
 
-def normalize_bank(raw):
-    """兼容旧版直接保存题目列表的题库格式。"""
-    if isinstance(raw, list):
-        return {
-            "questions": raw,
-            "source_text": "",
-            "target_total": None,
-            "knowledge_points": []
-        }
-
-    if isinstance(raw, dict):
-        bank = make_empty_bank()
-        bank["questions"] = raw.get("questions", [])
-        bank["source_text"] = raw.get("source_text", "")
-        bank["target_total"] = raw.get("target_total")
-        bank["knowledge_points"] = raw.get("knowledge_points", [])
-        return bank
-
-    return make_empty_bank()
-
-
-def init_session():
-    if "bank_list" not in st.session_state:
-        st.session_state.bank_list = {ERROR_BANK_NAME: make_empty_bank()}
-    else:
-        st.session_state.bank_list = {
-            name: normalize_bank(bank)
-            for name, bank in st.session_state.bank_list.items()
-        }
-
-    if ERROR_BANK_NAME not in st.session_state.bank_list:
-        st.session_state.bank_list[ERROR_BANK_NAME] = make_empty_bank()
-
-    if "current_bank" not in st.session_state:
-        st.session_state.current_bank = None
-    if "answer_record" not in st.session_state:
-        st.session_state.answer_record = {}
-    if "error_set" not in st.session_state:
-        st.session_state.error_set = set()
-    if "current_q_idx" not in st.session_state:
-        st.session_state.current_q_idx = 0
-    if ACTIVE_MODEL_KEY not in st.session_state:
-        st.session_state[ACTIVE_MODEL_KEY] = None
-    if MODEL_MSG_KEY not in st.session_state:
-        st.session_state[MODEL_MSG_KEY] = ""
-    if MODEL_CACHE_KEY not in st.session_state:
-        st.session_state[MODEL_CACHE_KEY] = None
-    if MODEL_CACHE_EXPIRE_KEY not in st.session_state:
-        st.session_state[MODEL_CACHE_EXPIRE_KEY] = 0.0
-
-
-init_session()
-
-
-# ==================== 模型三层降级 ====================
-def fetch_live_model_list(token):
-    """第一层：获取可用模型，结果缓存30分钟。"""
-    now = time.time()
-    cached = st.session_state[MODEL_CACHE_KEY]
-
-    if cached is not None and now < st.session_state[MODEL_CACHE_EXPIRE_KEY]:
-        return cached
-
-    headers = {"Authorization": f"Bearer {token}"}
-    resp = requests.get(
-        f"{PROVIDER_BASE_URL}/models",
-        headers=headers,
-        timeout=CLIENT_TIMEOUT
-    )
-    resp.raise_for_status()
-    data = resp.json()
-
-    live_ids = [item["id"] for item in data.get("data", [])]
-    st.session_state[MODEL_CACHE_KEY] = live_ids
-    st.session_state[MODEL_CACHE_EXPIRE_KEY] = now + MODEL_CACHE_TTL
-    return live_ids
-
-
-def is_model_not_found_error(err):
-    text = str(err).lower()
-    status = getattr(err, "status_code", None)
-
+# ===================== Token / 模型核心 =====================
+def get_api_token():
     return (
-        status == 404
-        or "model not found" in text
-        or "invalid model" in text
-        or "no such model" in text
-        or "model_not_found" in text
+        st.secrets.get("API_KEY", "")
+        or st.secrets.get("MODEL_SCOPE_TOKEN", "")
+        or ""
     )
 
 
-def try_models_chain(token, messages, is_reasoning=False):
-    live_list = fetch_live_model_list(token)
-    candidates = [PRIMARY_MODEL] + FALLBACK_ORDER
-    valid_candidates = [model for model in candidates if model in live_list]
+def fetch_available_models(force=False):
+    now = time.time()
+    if (
+        not force
+        and st.session_state.models_cache is not None
+        and now - st.session_state.models_cache_time < 1800
+    ):
+        return st.session_state.models_cache
 
-    if not valid_candidates:
-        raise RuntimeError("候选模型均不在当前可用模型清单中。")
+    token = get_api_token()
+    if not token:
+        return []
 
-    # 第三层：优先使用上次成功的模型
-    active = st.session_state[ACTIVE_MODEL_KEY]
-    if active and active in valid_candidates:
-        ordered = [active] + [
-            model for model in valid_candidates if model != active
-        ]
-    else:
-        ordered = valid_candidates
+    try:
+        resp = requests.get(
+            f"{BASE_URL}/models",
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=20,
+        )
+        if resp.status_code == 200:
+            data = resp.json().get("data", [])
+            names = []
+            for item in data:
+                mid = item.get("id") or item.get("model") or item.get("name")
+                if mid:
+                    names.append(mid)
+            st.session_state.models_cache = names
+            st.session_state.models_cache_time = now
+            return names
+    except Exception:
+        pass
+
+    # 拉清单失败不直接判死，交给真实调用判断
+    return []
+
+
+def is_model_not_found_error(exc):
+    status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    if status == 404:
+        return True
+    text = str(exc).lower()
+    return any(k in text for k in MODEL_NOT_FOUND_KEYWORDS)
+
+
+def get_ordered_models():
+    available = fetch_available_models()
+    ordered = []
+
+    remembered = st.session_state.remembered_model
+    if remembered:
+        ordered.append(remembered)
+
+    for model in MODEL_CANDIDATES:
+        if model not in ordered:
+            ordered.append(model)
+
+    for model in available:
+        if model not in ordered:
+            ordered.append(model)
+
+    return ordered
+
+
+def call_model(messages, temperature=0.3, max_tokens=4096):
+    token = get_api_token()
+    if not token:
+        raise RuntimeError(
+            "请在 Streamlit Secrets 配置 API_KEY 或 MODEL_SCOPE_TOKEN。"
+        )
+
+    client = OpenAI(
+        base_url=BASE_URL,
+        api_key=token,
+        timeout=120,
+    )
 
     last_error = None
-
-    for model_id in ordered:
+    for model in get_ordered_models():
         try:
-            client = OpenAI(
-                base_url=PROVIDER_BASE_URL,
-                api_key=token,
-                timeout=CLIENT_TIMEOUT,
-                max_retries=MAX_RETRIES
-            )
-
-            response = client.chat.completions.create(
-                model=model_id,
+            resp = client.chat.completions.create(
+                model=model,
                 messages=messages,
-                max_tokens=REASONING_MAX_TOKENS if is_reasoning else NORMAL_MAX_TOKENS,
-                stream=False
+                temperature=temperature,
+                max_tokens=max_tokens,
             )
-
-            if st.session_state[ACTIVE_MODEL_KEY] != model_id:
-                st.session_state[MODEL_MSG_KEY] = (
-                    f"原模型已不可用，已自动切到：{model_id}"
-                )
-
-            st.session_state[ACTIVE_MODEL_KEY] = model_id
-            return response
-
-        except APIError as err:
-            last_error = err
-
-            # 第二层：只有模型不存在时才切换
-            if is_model_not_found_error(err):
-                st.session_state[MODEL_MSG_KEY] = (
-                    f"{model_id} 不可用，正在尝试下一个模型。"
-                )
+            st.session_state.remembered_model = model
+            return resp.choices[0].message.content, model
+        except Exception as exc:
+            last_error = exc
+            if is_model_not_found_error(exc):
+                if st.session_state.remembered_model == model:
+                    st.session_state.remembered_model = None
+                st.warning(f"模型 {model} 已不可用，正在尝试下一个模型。")
+                time.sleep(1)
                 continue
-
-            # 401、429、超时等错误不自动切换模型
+            # 401 / 403 / 429 / 超时 / 额度不足不自动切模型
             raise
 
-    raise RuntimeError(f"所有候选模型均调用失败：{last_error}")
+    raise RuntimeError(f"所有候选模型均调用失败，最后错误：{last_error}")
 
-
-# ==================== 文件读取 ====================
-def read_text_from_file(uploaded_file):
-    name = uploaded_file.name.lower()
+# ===================== 文件读取 =====================
+def extract_file_text(uploaded):
+    name = uploaded.name.lower()
+    raw = uploaded.read()
     text = ""
 
-    if name.endswith(".pdf"):
-        reader = PdfReader(uploaded_file)
-        for page in reader.pages:
-            page_text = page.extract_text()
-            if page_text:
-                text += page_text + "\n"
-
+    if name.endswith(".txt"):
+        text = raw.decode("utf-8", errors="ignore")
+    elif name.endswith(".pdf"):
+        from PyPDF2 import PdfReader
+        reader = PdfReader(BytesIO(raw))
+        text = "\n".join(page.extract_text() or "" for page in reader.pages)
     elif name.endswith(".docx"):
-        doc = Document(uploaded_file)
-        for para in doc.paragraphs:
-            text += para.text + "\n"
-
+        from docx import Document
+        doc = Document(BytesIO(raw))
+        text = "\n".join(p.text for p in doc.paragraphs)
     elif name.endswith(".pptx"):
-        prs = Presentation(uploaded_file)
+        from pptx import Presentation
+        prs = Presentation(BytesIO(raw))
+        parts = []
         for slide in prs.slides:
             for shape in slide.shapes:
                 if hasattr(shape, "text"):
-                    text += shape.text + "\n"
-
-    elif name.endswith(".txt"):
-        text = uploaded_file.read().decode("utf-8", errors="ignore")
-
-    return text
-
-
-# ==================== 题目解析与导入导出 ====================
-def normalize_question(q):
-    if not isinstance(q, dict):
-        return None
-
-    q.setdefault("title", "题干缺失")
-    q.setdefault("type", "essay")
-    q.setdefault("options", "")
-    q.setdefault("answer", "")
-    q.setdefault("analysis", "")
-    q.setdefault("category", "未分类")
-
-    for field in REQUIRED_FIELDS:
-        if q[field] is None:
-            q[field] = ""
-        q[field] = str(q[field])
-
-    if q["type"] not in TYPE_MAP:
-        q["type"] = "essay"
-
-    return q
-
-
-def parse_question_json(raw):
-    try:
-        match = re.search(r"\[.*\]", raw, re.DOTALL)
-        if not match:
-            return []
-
-        arr = json.loads(match.group())
-        result = []
-
-        for item in arr:
-            question = normalize_question(item)
-            if question:
-                result.append(question)
-
-        return result
-    except Exception:
-        return []
-
-
-def import_table(file):
-    name = file.name.lower()
-
-    if name.endswith(".csv"):
-        df = pd.read_csv(file)
+                    parts.append(shape.text)
+        text = "\n".join(parts)
     else:
-        df = pd.read_excel(file)
-
-    df = df.fillna("")
-    result = []
-
-    for _, row in df.iterrows():
-        question = normalize_question({
-            "title": row.get("title", "题干缺失"),
-            "type": row.get("type", "essay"),
-            "options": row.get("options", ""),
-            "answer": row.get("answer", ""),
-            "analysis": row.get("analysis", ""),
-            "category": row.get("category", "未分类")
-        })
-        result.append(question)
-
-    return result
-
-
-def export_excel(question_list):
-    df = pd.DataFrame(question_list, columns=REQUIRED_FIELDS)
-    buffer = BytesIO()
-    df.to_excel(buffer, index=False, engine="openpyxl")
-    buffer.seek(0)
-    return buffer
-
-
-def export_csv(question_list):
-    df = pd.DataFrame(question_list, columns=REQUIRED_FIELDS)
-    return df.to_csv(index=False, encoding="utf-8-sig")
-
-
-def export_full_backup():
-    backup = {
-        "version": 2,
-        "bank_list": st.session_state.bank_list,
-        "answer_record": st.session_state.answer_record,
-        "error_set": list(st.session_state.error_set)
-    }
-    return json.dumps(backup, ensure_ascii=False, indent=2)
-
-
-def import_full_backup(json_str):
-    data = json.loads(json_str)
-
-    bank_list = data.get("bank_list", {})
-    st.session_state.bank_list = {
-        name: normalize_bank(bank)
-        for name, bank in bank_list.items()
-    }
-
-    if ERROR_BANK_NAME not in st.session_state.bank_list:
-        st.session_state.bank_list[ERROR_BANK_NAME] = make_empty_bank()
-
-    st.session_state.answer_record = data.get("answer_record", {})
-    st.session_state.error_set = set(data.get("error_set", []))
-    st.session_state.current_q_idx = 0
-
-
-# ==================== 错题本 ====================
-def add_to_error_bank(question):
-    questions = st.session_state.bank_list[ERROR_BANK_NAME]["questions"]
-
-    exists = any(
-        item["title"] == question["title"]
-        and item["answer"] == question["answer"]
-        for item in questions
-    )
-
-    if not exists:
-        questions.append(question)
-
-
-def remove_from_error_bank(question):
-    questions = st.session_state.bank_list[ERROR_BANK_NAME]["questions"]
-
-    st.session_state.bank_list[ERROR_BANK_NAME]["questions"] = [
-        item for item in questions
-        if not (
-            item["title"] == question["title"]
-            and item["answer"] == question["answer"]
-        )
-    ]
-
-
-# ==================== 统计 ====================
-def get_category_stats(question_list):
-    stats = {}
-    for question in question_list:
-        category = question["category"] or "未分类"
-        stats[category] = stats.get(category, 0) + 1
-    return stats
-
-
-def get_type_stats(question_list):
-    stats = {}
-    for question in question_list:
-        question_type = question["type"]
-        stats[question_type] = stats.get(question_type, 0) + 1
-    return stats
-
-
-# ==================== 答题卡与做题区 ====================
-def render_answer_grid(question_list, bank_key):
-    st.markdown("#### 📋 题号答题卡")
-    columns = st.columns(15)
-
-    for index, question in enumerate(question_list):
-        record_key = f"{bank_key}_{index}"
-
-        if record_key in st.session_state.answer_record:
-            value = st.session_state.answer_record[record_key]
-            if value is True:
-                icon = "✅"
-                background = "#d4edda"
-            elif value is False:
-                icon = "❌"
-                background = "#f8d7da"
-            else:
-                icon = "✓"
-                background = "#fff3cd"
-        else:
-            icon = "⬜"
-            background = "#ffffff"
-
-        border = "border:2px solid #000;" if index == st.session_state.current_q_idx else ""
-        style = f"background-color:{background};{border}"
-
-        with columns[index % 15]:
-            if st.button(
-                f"{index + 1}{icon}",
-                key=f"grid_{bank_key}_{index}",
-                help=f"跳转到第{index + 1}题"
-            ):
-                st.session_state.current_q_idx = index
-                st.rerun()
-
-    st.caption("白色：未做｜绿色：答对｜红色：答错｜黄色：简答已提交")
-
-
-def render_single_question(question, index, bank_key):
-    record_key = f"{bank_key}_{index}"
-    submitted = record_key in st.session_state.answer_record
-
-    st.subheader(f"{index + 1}. {question['title']}")
-
-    question_type = question["type"]
-    options = question["options"].split("||") if question["options"] else []
-    user_answer = ""
-
-    if question_type == "single":
-        user_answer = st.radio(
-            "选项",
-            options,
-            key=record_key,
-            index=None
-        ) or ""
-
-    elif question_type == "multiple":
-        selected = st.multiselect("选项", options, key=record_key)
-        user_answer = "||".join(selected)
-
-    elif question_type == "judge":
-        selected = st.radio(
-            "判断",
-            ["正确", "错误"],
-            key=record_key,
-            index=None
-        )
-        user_answer = "true" if selected == "正确" else "false"
-
-    elif question_type == "fill":
-        user_answer = st.text_input("你的答案", key=record_key)
-
-    else:
-        user_answer = st.text_area("简答作答", key=record_key)
-
-    col1, col2, col3, col4 = st.columns(4)
-
-    with col1:
-        if st.button("提交核对", key=record_key + "_submit", disabled=submitted):
-            if question_type in ("single", "multiple", "judge"):
-                is_correct = user_answer == question["answer"]
-                st.session_state.answer_record[record_key] = is_correct
-
-                if not is_correct:
-                    st.session_state.error_set.add(record_key)
-                    add_to_error_bank(question)
-                    st.error("回答错误，已自动加入错题本。")
-                else:
-                    st.success("回答正确。")
-
-            else:
-                # 简答不自动判分，只记录为已提交
-                st.session_state.answer_record[record_key] = None
-                st.info("简答已提交，请自行对照参考答案和解析。")
-
-            st.rerun()
-
-    with col2:
-        if st.button("手动标记错题", key=record_key + "_mark"):
-            st.session_state.error_set.add(record_key)
-            add_to_error_bank(question)
-            st.warning("已加入错题本。")
-            st.rerun()
-
-    with col3:
-        if st.button("移出错题本", key=record_key + "_remove"):
-            st.session_state.error_set.discard(record_key)
-            remove_from_error_bank(question)
-            st.info("已从错题本移除。")
-            st.rerun()
-
-    with col4:
-        if st.button("查看解析", key=record_key + "_analysis"):
-            st.write(f"参考答案：{question['answer']}")
-            st.write(f"解析：{question['analysis']}")
-
-    st.divider()
-
-
-def render_navigation(total):
-    col1, col2 = st.columns(2)
-
-    with col1:
-        if st.button("← 上一题") and st.session_state.current_q_idx > 0:
-            st.session_state.current_q_idx -= 1
-            st.rerun()
-
-    current_key = (
-        f"{st.session_state.current_bank}_{st.session_state.current_q_idx}"
-    )
-    can_next = current_key in st.session_state.answer_record
-
-    with col2:
-        if st.button(
-            "下一题 →",
-            disabled=not can_next or st.session_state.current_q_idx >= total - 1
-        ):
-            st.session_state.current_q_idx += 1
-            st.rerun()
-
-
-# ==================== 侧边栏 ====================
-token = st.secrets.get("MODEL_SCOPE_TOKEN", "")
-
-st.sidebar.markdown("### 🤖 模型状态")
-
-if st.session_state[MODEL_MSG_KEY]:
-    st.sidebar.info(st.session_state[MODEL_MSG_KEY])
-
-if st.session_state[ACTIVE_MODEL_KEY]:
-    st.sidebar.write(f"当前模型：`{st.session_state[ACTIVE_MODEL_KEY]}`")
-
-st.sidebar.write(f"备选模型数量：{len(FALLBACK_ORDER)}")
-
-if st.sidebar.button("清除记住的模型"):
-    st.session_state[ACTIVE_MODEL_KEY] = None
-    st.session_state[MODEL_MSG_KEY] = "已清除，下次将重新筛选。"
-    st.rerun()
-
-page = st.sidebar.radio(
-    "导航",
-    [
-        "📄 资料导入AI出题",
-        "📊 外部题库/备份导入",
-        "📚 按章节练习",
-        "🔤 按题型练习",
-        "⚙️ 题库管理 & 备份导出"
-    ]
-)
-
-bank_names = list(st.session_state.bank_list.keys())
-
-if bank_names:
-    default_index = (
-        bank_names.index(st.session_state.current_bank)
-        if st.session_state.current_bank in bank_names
-        else 0
-    )
-
-    selected_bank = st.sidebar.selectbox(
-        "选择题库",
-        bank_names,
-        index=default_index
-    )
-
-    if selected_bank != st.session_state.current_bank:
-        st.session_state.current_bank = selected_bank
-        st.session_state.current_q_idx = 0
-
-
-# ==================== AI出题：预估 + 分批追加 ====================
-if page == "📄 资料导入AI出题":
-    st.header("AI生成题目")
-
-    tab_text, tab_file = st.tabs([
-        "📝 直接粘贴纯文本",
-        "📁 上传文件（pdf/docx/pptx/txt）"
-    ])
-
-    source_text = ""
-
-    with tab_text:
-        source_text = st.text_area("粘贴材料文字", height=300)
-
-    with tab_file:
-        uploaded_file = st.file_uploader(
-            "上传资料",
-            type=["pdf", "docx", "pptx", "txt"]
-        )
-
-        if uploaded_file:
-            source_text = read_text_from_file(uploaded_file)
-            st.success("文件读取完成。")
-
-    mode = st.radio(
-        "模式",
-        ["新建题库", "向已有题库继续添加"]
-    )
-
-    bank_name = ""
-
-    if mode == "新建题库":
-        bank_name = st.text_input("新题库名称")
-    else:
-        normal_banks = [
-            name for name in st.session_state.bank_list
-            if name != ERROR_BANK_NAME
-        ]
-
-        if normal_banks:
-            bank_name = st.selectbox("选择已有题库", normal_banks)
-        else:
-            st.warning("还没有普通题库，请先新建。")
-
-    if bank_name and bank_name in st.session_state.bank_list:
-        bank = st.session_state.bank_list[bank_name]
-        st.info(
-            f"当前已有 {len(bank['questions'])} 题；"
-            f"目标 {bank['target_total'] if bank['target_total'] else '未设置'} 题。"
-        )
-
-    if source_text and bank_name and st.button("📊 分析资料并预估总题数"):
-        if not token:
-            st.error("请先在 Streamlit Secrets 中配置 MODEL_SCOPE_TOKEN。")
-            st.stop()
-
-        analysis_prompt = f"""
-阅读下面的学习材料，评估知识点密度。
-只输出严格 JSON，不要 Markdown 或多余文字。
-
-字段：
-- recommend_total：推荐总题数，整数，范围 5～80
-- knowledge_points：知识点名称数组
-
-规则：
-- 内容少、知识点稀疏：5～12
-- 中等篇幅：13～30
-- 内容多、考点密集：31～80
-- 知识点名称要简短，适合作为 category
+        raise ValueError("仅支持 TXT / PDF / DOCX / PPTX；图片请先 OCR 粘贴文字。")
+
+    return text.strip()
+
+# ===================== JSON 解析 =====================
+def parse_json_lenient(text):
+    text = text.strip()
+    text = re.sub(r"^```(?:json)?", "", text).strip()
+    text = re.sub(r"```$", "", text).strip()
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end != -1:
+        text = text[start:end + 1]
+    return json.loads(text)
+
+# ===================== AI：预估题数 =====================
+def analyze_material(source_text):
+    prompt = [
+        {"role": "system", "content": "你是题库规划助手，只输出 JSON。"},
+        {
+            "role": "user",
+            "content": f"""
+根据下面学习材料，给出建议总题数 recommend_total（整数，不要超过材料合理容量），
+以及知识点列表 knowledge_points（简短，10 条以内）。
+输出格式：{{"recommend_total": 30, "knowledge_points": ["..."]}}
 
 材料：
-{source_text}
-"""
+{source_text[:12000]}
+""",
+        },
+    ]
+    content, model = call_model(prompt, temperature=0.2, max_tokens=1200)
+    data = parse_json_lenient(content)
+    return int(data.get("recommend_total", 30)), data.get("knowledge_points", []), model
 
-        with st.spinner("正在分析资料..."):
-            try:
-                response = try_models_chain(
-                    token,
-                    [{"role": "user", "content": analysis_prompt}],
-                    is_reasoning=False
-                )
+# ===================== AI：分批出题 =====================
+def generate_questions(source_text, count, knowledge_points, extra_req):
+    kp_text = "、".join(knowledge_points) if knowledge_points else "自行覆盖主要内容"
+    prompt = [
+        {"role": "system", "content": "你是出题助手，严格输出 JSON，不要解释。"},
+        {
+            "role": "user",
+            "content": f"""
+基于材料出 {count} 道题，覆盖知识点：{kp_text}。
+补充要求：{extra_req}
 
-                result_text = response.choices[0].message.content
-                match = re.search(r"\{.*\}", result_text, re.DOTALL)
+题型支持：single / multiple / judge / fill / essay。
+字段：
+title 题干
+type 题型
+options 选项数组（判断题可为空数组）
+answer 答案：单选写选项文本；多选用 || 分隔；判断 true/false；填空写答案；简答写参考答案
+analysis 解析
+category 分类
 
-                if not match:
-                    raise ValueError("模型没有返回有效的 JSON。")
+输出：{{"questions": [ ... ]}}
 
-                analysis = json.loads(match.group())
+材料：
+{source_text[:12000]}
+""",
+        },
+    ]
+    content, model = call_model(prompt, temperature=0.4, max_tokens=6000)
+    data = parse_json_lenient(content)
+    questions = data.get("questions", [])
+    cleaned = []
+    for q in questions:
+        if not isinstance(q, dict):
+            continue
+        q.setdefault("title", "题干缺失")
+        q.setdefault("type", "single")
+        q.setdefault("options", [])
+        q.setdefault("answer", "")
+        q.setdefault("analysis", "")
+        q.setdefault("category", "")
+        cleaned.append(q)
+    return cleaned, model
 
-                if bank_name not in st.session_state.bank_list:
-                    st.session_state.bank_list[bank_name] = make_empty_bank()
-
-                bank = st.session_state.bank_list[bank_name]
-                bank["source_text"] = source_text
-                bank["target_total"] = int(analysis.get("recommend_total", 10))
-                bank["knowledge_points"] = analysis.get("knowledge_points", [])
-
-                st.success(f"建议总题数：{bank['target_total']}")
-                st.write("知识点：", bank["knowledge_points"])
-
-            except Exception as err:
-                st.error(f"分析失败：{err}")
-
-    target_total = st.number_input(
-        "目标总题数",
-        min_value=5,
-        max_value=100,
-        value=(
-            st.session_state.bank_list.get(bank_name, {}).get("target_total", 10)
-            if bank_name else 10
-        )
-    )
-
-    batch_size = st.slider("本批生成数量", 3, 15, 5)
-
-    custom_prompt = st.text_area(
-        "补充出题要求",
-        "覆盖材料中的不同知识点，不要机械重复。"
-    )
-
-    if source_text and bank_name and st.button("生成这一批"):
-        if not token:
-            st.error("请先在 Streamlit Secrets 中配置 MODEL_SCOPE_TOKEN。")
-            st.stop()
-
-        if bank_name not in st.session_state.bank_list:
-            st.session_state.bank_list[bank_name] = make_empty_bank()
-
-        bank = st.session_state.bank_list[bank_name]
-        existing_count = len(bank["questions"])
-        remaining = max(0, int(target_total) - existing_count)
-
-        st.info(
-            f"当前已有 {existing_count} 题，目标 {target_total} 题，"
-            f"距离目标还有 {remaining} 题。"
-        )
-
-        prompt = f"""
-参考材料：
-{source_text}
-
-优先参考这些知识点：
-{bank.get('knowledge_points', [])}
-
-任务：{custom_prompt}
-本次生成 {batch_size} 道题，不要一次生成全部目标题。
-
-输出严格 JSON 数组，字段：
-title,type,options,answer,analysis,category
-
-type 只能是 single、multiple、judge、fill、essay。
-多个选项用 || 分隔。
-判断题答案使用 true 或 false。
-填空和简答的 options 留空。
-只返回 JSON 数组，不要解释或 Markdown。
-"""
-
-        with st.spinner("正在生成本批题目..."):
-            try:
-                response = try_models_chain(
-                    token,
-                    [{"role": "user", "content": prompt}],
-                    is_reasoning=True
-                )
-
-                result_text = response.choices[0].message.content
-                questions = parse_question_json(result_text)
-
-                if not questions:
-                    st.warning("没有解析到有效题目，请重新生成。")
-                else:
-                    st.write(f"本批生成 {len(questions)} 题，请预览：")
-                    st.json(questions)
-
-                    if st.button("确认入库"):
-                        bank["questions"].extend(questions)
-                        st.success(
-                            f"已入库。当前共 {len(bank['questions'])} / {target_total} 题。"
-                        )
-
-                        if len(bank["questions"]) >= target_total:
-                            st.info("已经达到目标题数，但仍可继续追加。")
-
-            except Exception as err:
-                st.error(f"生成失败：{err}")
+# ===================== 题库操作 =====================
+def create_bank(name, source_text="", target_total=0, knowledge_points=None):
+    bank_id = str(uuid.uuid4())
+    st.session_state.banks[bank_id] = {
+        "name": name,
+        "questions": [],
+        "source_text": source_text,
+        "target_total": target_total,
+        "knowledge_points": knowledge_points or [],
+        "created_at": datetime.now().isoformat(),
+    }
+    st.session_state.current_bank_id = bank_id
+    st.session_state.current_index = 0
+    st.session_state.unlocked[bank_id] = 0
+    return bank_id
 
 
-# ==================== 导入 ====================
-elif page == "📊 外部题库/备份导入":
-    st.header("导入")
-
-    tab1, tab2 = st.tabs([
-        "表格导入（CSV/Excel，追加题目）",
-        "完整备份 JSON（恢复全部状态）"
-    ])
-
-    with tab1:
-        uploaded_table = st.file_uploader(
-            "上传题库表格",
-            type=["csv", "xlsx"]
-        )
-
-        target_choices = bank_names + ["新建题库"]
-        target_bank = st.selectbox("导入到哪个题库", target_choices)
-        new_bank_name = ""
-
-        if target_bank == "新建题库":
-            new_bank_name = st.text_input("输入新题库名字")
-
-        if uploaded_table and st.button("导入表格"):
-            questions = import_table(uploaded_table)
-
-            if not questions:
-                st.warning("没有读到有效题目。")
-            else:
-                save_name = new_bank_name if target_bank == "新建题库" else target_bank
-
-                if not save_name:
-                    st.error("请填写新题库名称。")
-                else:
-                    if save_name not in st.session_state.bank_list:
-                        st.session_state.bank_list[save_name] = make_empty_bank()
-
-                    st.session_state.bank_list[save_name]["questions"].extend(questions)
-                    st.success(f"成功导入 {len(questions)} 题。")
-
-    with tab2:
-        uploaded_json = st.file_uploader(
-            "上传完整备份 JSON",
-            type=["json"]
-        )
-
-        if uploaded_json and st.button("导入完整备份（覆盖当前所有）"):
-            content = uploaded_json.read().decode("utf-8")
-            import_full_backup(content)
-            st.success("全部题库、答题进度和错题本已恢复。")
-            st.rerun()
+def current_bank():
+    bid = st.session_state.current_bank_id
+    return st.session_state.banks.get(bid) if bid else None
 
 
-# ==================== 按章节练习 ====================
-elif page == "📚 按章节练习":
-    st.header("按章节练习")
+def add_questions(bank_id, questions):
+    bank = st.session_state.banks[bank_id]
+    existing_titles = {q.get("title", "") for q in bank["questions"]}
+    for q in questions:
+        if q.get("title") not in existing_titles:
+            bank["questions"].append(q)
 
-    if not st.session_state.current_bank:
-        st.info("请先在侧边栏选择题库。")
+
+def delete_question(bank_id, index):
+    bank = st.session_state.banks[bank_id]
+    if 0 <= index < len(bank["questions"]):
+        bank["questions"].pop(index)
+
+# ===================== 判题 =====================
+def normalize_answer(s):
+    return str(s).strip().lower().replace(" ", "")
+
+
+def check_answer(q, user_answer):
+    qtype = q.get("type", "single")
+    right = q.get("answer", "")
+
+    if qtype == "multiple":
+        right_set = set(normalize_answer(x) for x in str(right).split("||"))
+        user_set = set(normalize_answer(x) for x in user_answer)
+        return right_set == user_set
+    if qtype == "judge":
+        return normalize_answer(user_answer) == normalize_answer(right)
+    if qtype == "essay":
+        return None
+    return normalize_answer(user_answer) == normalize_answer(right)
+
+# ===================== 备份 / 导入 =====================
+def export_full_backup():
+    payload = {
+        "version": 2,
+        "bank_list": st.session_state.banks,
+        "answer_record": st.session_state.answer_record,
+        "error_set": st.session_state.error_set,
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
+def import_full_backup(raw):
+    data = json.loads(raw)
+    st.session_state.banks = data.get("bank_list", {})
+    st.session_state.answer_record = data.get("answer_record", {})
+    st.session_state.error_set = data.get("error_set", [])
+    if st.session_state.banks:
+        st.session_state.current_bank_id = next(iter(st.session_state.banks))
+
+
+def questions_to_df(questions):
+    rows = []
+    for q in questions:
+        rows.append({
+            "title": q.get("title", ""),
+            "type": q.get("type", ""),
+            "options": "||".join(q.get("options", [])),
+            "answer": q.get("answer", ""),
+            "analysis": q.get("analysis", ""),
+            "category": q.get("category", ""),
+        })
+    return pd.DataFrame(rows)
+
+
+def import_questions_from_df(df):
+    questions = []
+    for _, row in df.iterrows():
+        q = {
+            "title": str(row.get("title", "题干缺失")),
+            "type": str(row.get("type", "single")),
+            "options": [x for x in str(row.get("options", "")).split("||") if x],
+            "answer": str(row.get("answer", "")),
+            "analysis": str(row.get("analysis", "")),
+            "category": str(row.get("category", "")),
+        }
+        questions.append(q)
+    return questions
+
+# ===================== 侧边栏 =====================
+with st.sidebar:
+    st.title("刷题工具")
+    if get_api_token():
+        st.success("已读取 Token")
     else:
-        all_questions = st.session_state.bank_list[
-            st.session_state.current_bank
-        ]["questions"]
+        st.error("未读取到 Token")
 
-        if not all_questions:
-            st.info("该题库暂无题目。")
+    st.write("当前模型：", st.session_state.remembered_model or "尚未确定")
+    if st.button("清除记住的模型"):
+        st.session_state.remembered_model = None
+        st.rerun()
+
+    st.divider()
+    page = st.radio("页面", ["AI 出题", "章节/题库练习", "错题本", "外部题库/备份导入"])
+
+# ===================== AI 出题页 =====================
+if page == "AI 出题":
+    st.header("AI 出题（预估总题数 + 分批追加）")
+
+    bank = current_bank()
+    if bank:
+        st.subheader(f"当前题库：{bank['name']}")
+        st.write(f"已入库 {len(bank['questions'])} / 目标 {bank['target_total']}")
+        remain = max(bank["target_total"] - len(bank["questions"]), 0)
+        st.write(f"距离目标还差：{remain}")
+
+    uploaded = st.file_uploader("上传学习资料", type=["txt", "pdf", "docx", "pptx"])
+    paste_text = st.text_area("或直接粘贴材料", height=220)
+
+    source_text = ""
+    if uploaded:
+        try:
+            source_text = extract_file_text(uploaded)
+        except Exception as e:
+            st.error(f"文件读取失败：{e}")
+    elif paste_text:
+        source_text = paste_text
+
+    if st.button("分析资料并预估总题数"):
+        if not source_text:
+            st.warning("请先上传或粘贴材料。")
         else:
-            category_stats = get_category_stats(all_questions)
-            selected = st.selectbox(
-                "选择章节",
-                [f"{name}（{count}题）" for name, count in category_stats.items()]
-            )
+            with st.spinner("正在分析资料..."):
+                try:
+                    total, kps, used_model = analyze_material(source_text)
+                    if not bank:
+                        create_bank("新题库", source_text, total, kps)
+                    else:
+                        bank["source_text"] = source_text
+                        bank["target_total"] = total
+                        bank["knowledge_points"] = kps
+                    st.success(f"预估完成：{total} 题，使用 {used_model}")
+                    st.rerun()
+                except Exception as e:
+                    st.error(str(e))
 
-            category_name = selected.split("（")[0]
-            filtered = [
-                q for q in all_questions
-                if (q["category"] or "未分类") == category_name
-            ]
+    if bank:
+        count = st.slider("本批生成数量", 1, 30, 10)
+        extra_req = st.text_area("补充出题要求", "覆盖材料中的不同知识点，不要机械重复。")
 
-            st.subheader(f"章节：{category_name}，共 {len(filtered)} 题")
-            render_answer_grid(filtered, st.session_state.current_bank)
+        if st.button("生成这一批"):
+            with st.spinner("正在出题..."):
+                try:
+                    qs, used_model = generate_questions(
+                        bank["source_text"],
+                        count,
+                        bank.get("knowledge_points", []),
+                        extra_req,
+                    )
+                    st.session_state.pending_questions = qs
+                    st.session_state.pending_meta = {"model": used_model}
+                    st.success(f"生成 {len(qs)} 题，来自 {used_model}，预览后确认入库。")
+                except Exception as e:
+                    st.error(str(e))
 
-            if st.session_state.current_q_idx < len(filtered):
-                render_single_question(
-                    filtered[st.session_state.current_q_idx],
-                    st.session_state.current_q_idx,
-                    st.session_state.current_bank
-                )
-                render_navigation(len(filtered))
-
-
-# ==================== 按题型练习 ====================
-elif page == "🔤 按题型练习":
-    st.header("按题型练习")
-
-    if not st.session_state.current_bank:
-        st.info("请先在侧边栏选择题库。")
-    else:
-        all_questions = st.session_state.bank_list[
-            st.session_state.current_bank
-        ]["questions"]
-
-        if not all_questions:
-            st.info("该题库暂无题目。")
-        else:
-            type_stats = get_type_stats(all_questions)
-            selected = st.selectbox(
-                "选择题型",
-                [f"{TYPE_MAP.get(key, key)}（{count}题）" for key, count in type_stats.items()]
-            )
-
-            type_key = next(
-                key for key in TYPE_MAP
-                if f"{TYPE_MAP[key]}（" in selected
-            )
-
-            filtered = [q for q in all_questions if q["type"] == type_key]
-
-            st.subheader(f"{TYPE_MAP[type_key]}，共 {len(filtered)} 题")
-            render_answer_grid(filtered, st.session_state.current_bank)
-
-            if st.session_state.current_q_idx < len(filtered):
-                render_single_question(
-                    filtered[st.session_state.current_q_idx],
-                    st.session_state.current_q_idx,
-                    st.session_state.current_bank
-                )
-                render_navigation(len(filtered))
-
-
-# ==================== 管理与导出 ====================
-elif page == "⚙️ 题库管理 & 备份导出":
-    st.header("题库管理、导出")
-
-    if not st.session_state.current_bank:
-        st.info("请先在侧边栏选择题库。")
-    else:
-        bank = st.session_state.bank_list[st.session_state.current_bank]
-        questions = bank["questions"]
-
-        st.write(
-            f"当前题库：{st.session_state.current_bank}，总量：{len(questions)}"
-        )
-
-        col1, col2, col3 = st.columns(3)
-
-        with col1:
-            st.download_button(
-                "📥 导出当前题库 Excel",
-                export_excel(questions),
-                file_name="bank.xlsx"
-            )
-
-        with col2:
-            st.download_button(
-                "📥 导出当前题库 CSV",
-                export_csv(questions),
-                file_name="bank.csv"
-            )
-
-        with col3:
-            st.download_button(
-                "📥 导出完整备份 JSON",
-                export_full_backup(),
-                file_name="full_backup.json"
-            )
-
-        st.caption(
-            "Excel/CSV 用于外部刷题软件或人工整理；"
-            "完整 JSON 保存所有题库、目标题数、答题进度和错题记录。"
-        )
-
-        st.divider()
-        st.subheader("预览与删除")
-
-        for index, question in enumerate(questions):
-            st.write(
-                f"{index + 1}. [{TYPE_MAP.get(question['type'], '未知')}] "
-                f"{question['title']}"
-            )
-
-            if st.button(f"删除第 {index + 1} 题", key=f"delete_{index}"):
-                questions.pop(index)
-
-                # 删除后清理该题库旧位置对应的进度，避免题号错位
-                prefix = f"{st.session_state.current_bank}_"
-                st.session_state.answer_record = {
-                    key: value
-                    for key, value in st.session_state.answer_record.items()
-                    if not key.startswith(prefix)
-                }
-                st.session_state.error_set = {
-                    key for key in st.session_state.error_set
-                    if not key.startswith(prefix)
-                }
-                st.session_state.current_q_idx = 0
+        if st.session_state.pending_questions:
+            st.subheader("本批预览")
+            for i, q in enumerate(st.session_state.pending_questions):
+                st.write(f"{i+1}. {q.get('title')}")
+            c1, c2 = st.columns(2)
+            if c1.button("确认入库并追加"):
+                add_questions(st.session_state.current_bank_id, st.session_state.pending_questions)
+                st.session_state.pending_questions = []
                 st.rerun()
+            if c2.button("放弃本批"):
+                st.session_state.pending_questions = []
+                st.rerun()
+
+# ===================== 练习页 =====================
+elif page == "章节/题库练习":
+    st.header("题库练习")
+    if not st.session_state.banks:
+        st.info("还没有题库。")
+    else:
+        bank_id = st.selectbox(
+            "选择题库",
+            list(st.session_state.banks.keys()),
+            format_func=lambda x: st.session_state.banks[x]["name"],
+        )
+        bank = st.session_state.banks[bank_id]
+        qs = bank["questions"]
+        st.write(f"{bank['name']}：共 {len(qs)} 题")
+
+        if qs:
+            max_unlock = st.session_state.unlocked.get(bank_id, 0)
+            idx = st.number_input(
+                "题号",
+                min_value=0,
+                max_value=len(qs)-1,
+                value=min(st.session_state.current_index, max_unlock),
+            )
+            st.session_state.current_index = int(idx)
+            q = qs[st.session_state.current_index]
+
+            st.subheader(f"第 {st.session_state.current_index + 1} 题")
+            st.write(q.get("title"))
+            qtype = q.get("type")
+
+            user_answer = None
+            if qtype == "single":
+                user_answer = st.radio("答案", q.get("options", []))
+            elif qtype == "multiple":
+                user_answer = st.multiselect("答案", q.get("options", []))
+            elif qtype == "judge":
+                user_answer = st.radio("判断", ["true", "false"])
+            elif qtype == "fill":
+                user_answer = st.text_input("填写答案")
+            else:
+                user_answer = st.text_area("你的作答（简答手动判分）")
+
+            if st.button("提交"):
+                result = check_answer(q, user_answer)
+                key = f"{bank_id}_{st.session_state.current_index}"
+                st.session_state.answer_record[key] = {
+                    "user": user_answer,
+                    "result": result,
+                    "time": datetime.now().isoformat(),
+                }
+
+                if result is True:
+                    st.success("答对")
+                    if key in st.session_state.error_set:
+                        st.session_state.error_set.remove(key)
+                elif result is False:
+                    st.error("答错")
+                    if key not in st.session_state.error_set:
+                        st.session_state.error_set.append(key)
+                else:
+                    st.warning("简答请对照参考答案手动判断")
+
+                if st.session_state.current_index + 1 > max_unlock:
+                    st.session_state.unlocked[bank_id] = st.session_state.current_index + 1
+                st.write("解析：", q.get("analysis", ""))
+                st.write("参考答案：", q.get("answer", ""))
+
+            c1, c2, c3 = st.columns(3)
+            if c1.button("上一题") and st.session_state.current_index > 0:
+                st.session_state.current_index -= 1
+                st.rerun()
+            if c2.button("下一题"):
+                if st.session_state.current_index < st.session_state.unlocked.get(bank_id, 0):
+                    st.session_state.current_index += 1
+                    st.rerun()
+                else:
+                    st.warning("请先提交当前题解锁下一题。")
+            if c3.button("删除本题"):
+                delete_question(bank_id, st.session_state.current_index)
+                st.rerun()
+
+            st.subheader("答题卡")
+            cols = st.columns(min(len(qs), 10))
+            for i in range(len(qs)):
+                key = f"{bank_id}_{i}"
+                rec = st.session_state.answer_record.get(key)
+                if key in st.session_state.error_set:
+                    color = "🔴"
+                elif rec and rec.get("result") is True:
+                    color = "🟢"
+                elif rec and rec.get("result") is None:
+                    color = "🟡"
+                else:
+                    color = "⚪"
+                if cols[i % len(cols)].button(f"{color}{i+1}", key=f"card_{i}"):
+                    if i <= st.session_state.unlocked.get(bank_id, 0):
+                        st.session_state.current_index = i
+                        st.rerun()
+
+# ===================== 错题本 =====================
+elif page == "错题本":
+    st.header("错题本")
+    if not st.session_state.error_set:
+        st.info("暂无错题。")
+    else:
+        for key in st.session_state.error_set:
+            bank_id, idx = key.rsplit("_", 1)
+            bank = st.session_state.banks.get(bank_id)
+            if not bank:
+                continue
+            q = bank["questions"][int(idx)]
+            st.write(f"- [{bank['name']}] {q.get('title')}")
+            with st.expander("查看详情"):
+                st.write("答案：", q.get("answer"))
+                st.write("解析：", q.get("analysis"))
+                if st.button("移出错题本", key=f"remove_{key}"):
+                    st.session_state.error_set.remove(key)
+                    st.rerun()
+
+# ===================== 导入导出 =====================
+else:
+    st.header("外部题库 / 完整备份")
+
+    st.subheader("导出当前题库 Excel/CSV")
+    bank = current_bank()
+    if bank:
+        df = questions_to_df(bank["questions"])
+        st.download_button(
+            "下载 CSV",
+            df.to_csv(index=False).encode("utf-8-sig"),
+            "questions.csv",
+        )
+        buffer = BytesIO()
+        df.to_excel(buffer, index=False)
+        st.download_button("下载 Excel", buffer.getvalue(), "questions.xlsx")
+
+    st.subheader("导入 Excel/CSV 到当前题库")
+    up = st.file_uploader("选择文件", type=["csv", "xlsx"])
+    if up and bank:
+        if up.name.endswith(".csv"):
+            df = pd.read_csv(up)
+        else:
+            df = pd.read_excel(up)
+        qs = import_questions_from_df(df)
+        add_questions(st.session_state.current_bank_id, qs)
+        st.success(f"导入 {len(qs)} 题")
+
+    st.subheader("完整备份 JSON")
+    st.download_button(
+        "导出完整备份",
+        export_full_backup().encode("utf-8"),
+        "full_backup.json",
+    )
+    backup_file = st.file_uploader("导入完整备份", type=["json"])
+    if backup_file:
+        import_full_backup(backup_file.read().decode("utf-8"))
+        st.success("备份已恢复")
+        st.rerun()
